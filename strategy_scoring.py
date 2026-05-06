@@ -13,6 +13,7 @@ from .config import BreakoutConfig, ExecutionConfig, PullbackConfig, RankingConf
 from .entry_trigger_engine import EntryTriggerEngine
 from .exit_engine import ExitEngine
 from .indicators import adx, anchored_vwap, atr, sma, slope_pct, validate_ohlcv_columns
+from .trend_filter import TrendState, classify_trend
 
 
 @dataclass(slots=True)
@@ -156,6 +157,7 @@ class StrategyScorer:
         component_scores = {
             "hard_filter": hard["score"],
             **tiers["component_scores"],
+            **self._prefixed_trigger_scores(trigger["component_scores"]),
         }
         return {
             "symbol": symbol,
@@ -166,7 +168,7 @@ class StrategyScorer:
             "trigger_pass": trigger["trigger_pass"],
             "total_score": total_score,
             "candidate_score": total_score,
-            "trigger_score": 0.0,
+            "trigger_score": trigger["trigger_score"],
             "tier_scores": tiers["tier_scores"],
             "component_scores": component_scores,
             "partial_scores": component_scores,
@@ -212,6 +214,17 @@ class StrategyScorer:
             result["failed_conditions"] = hard["failed_conditions"]
             result["flags"] = hard["flags"]
             return result
+        if box["box_start_idx"] is None and hard["flags"].get("momentum_expansion"):
+            rolling_high = float(pd.to_numeric(working["high"], errors="coerce").shift(1).tail(60).max())
+            rolling_low = float(pd.to_numeric(working["low"], errors="coerce").shift(1).tail(60).min())
+            box = {
+                "box_start_idx": max(0, len(working) - 61),
+                "box_end_idx": len(working) - 2,
+                "box_days": min(60, len(working) - 1),
+                "box_high": rolling_high,
+                "box_low": rolling_low,
+                "box_width_pct": round((rolling_high - rolling_low) / max(rolling_high, 1e-6), 4),
+            }
         self._breakout_funnel["after_box_detection_count"] += 1
         self._breakout_funnel["after_close_near_top_count"] += 1
 
@@ -247,6 +260,7 @@ class StrategyScorer:
         component_scores = {
             "hard_filter": hard["score"],
             **tiers["component_scores"],
+            **self._prefixed_trigger_scores(trigger["component_scores"]),
         }
         return {
             "symbol": symbol,
@@ -259,8 +273,9 @@ class StrategyScorer:
             "retest_pass": trigger["retest_pass"],
             "total_score": total_score,
             "candidate_score": total_score,
-            "confirmation_score": 0.0,
-            "retest_score": 0.0,
+            "trigger_score": trigger["trigger_score"],
+            "confirmation_score": trigger["confirmation_score"],
+            "retest_score": trigger["retest_score"],
             "tier_scores": tiers["tier_scores"],
             "component_scores": component_scores,
             "partial_scores": component_scores,
@@ -370,6 +385,10 @@ class StrategyScorer:
             "display_priority": 0.0,
         }
 
+    @staticmethod
+    def _prefixed_trigger_scores(component_scores: dict[str, float]) -> dict[str, float]:
+        return {f"trigger_{name}": score for name, score in component_scores.items()}
+
     def _default_market_regime(self) -> dict:
         return {
             "market_state": "neutral",
@@ -405,6 +424,8 @@ class StrategyScorer:
             working["turnover"] = working["close"] * working["volume"]
         if "avg_turnover_20" not in working.columns:
             working["avg_turnover_20"] = working["turnover"].rolling(20, min_periods=1).mean()
+        if "avg_turnover_5" not in working.columns:
+            working["avg_turnover_5"] = working["turnover"].rolling(5, min_periods=1).mean()
         return working
 
     def _evaluate_pullback_hard_filter(self, df: pd.DataFrame, wave: WaveLevels) -> dict:
@@ -418,12 +439,21 @@ class StrategyScorer:
             "above_swing_low": bool(wave.swing_low is not None and close >= wave.swing_low * 0.98),
             "ma_stack_loose": bool(ma20 is not None and ma60 is not None and ma20 >= ma60 * 0.96),
             "ma20_not_broken": bool(ma20 is not None and close >= ma20 * 0.93),
-            "adx_background_ok": adx_value >= self.trend_config.adx_hard_floor,
+            "adx_background_ok": (not self.trend_config.require_adx_for_pullback) or adx_value >= self.trend_config.adx_hard_floor,
         }
+        trend_class = classify_trend(df, self.trend_config)
+        ma60_slope_value = self._safe_float(last.get("ma60_slope"))
+        pullback_structure_ok = (
+            trend_class.get("trend_state") == TrendState.PULLBACK.value
+            and ma60 is not None
+            and close >= ma60 * 0.95
+            and ma60_slope_value is not None
+            and ma60_slope_value >= 0
+        )
         failed = []
         if not flags["above_swing_low"]:
             failed.append("swing_low_broken")
-        if not (flags["ma_stack_loose"] or flags["ma20_not_broken"]):
+        if not (flags["ma_stack_loose"] or flags["ma20_not_broken"] or pullback_structure_ok):
             failed.append("trend_structure_damaged")
         if not flags["adx_background_ok"]:
             failed.append("adx_extremely_weak")
@@ -434,7 +464,15 @@ class StrategyScorer:
 
     def _evaluate_breakout_hard_filter(self, df: pd.DataFrame, box: dict[str, int | float | None]) -> dict:
         if box["box_start_idx"] is None:
-            return {"pass": False, "failed_conditions": ["box_not_detected"], "score": 0.0, "flags": {}}
+            momentum = self._detect_momentum_expansion(df)
+            if momentum["pass"]:
+                return {
+                    "pass": True,
+                    "failed_conditions": [],
+                    "score": 10.0,
+                    "flags": {"momentum_expansion": True, **momentum["flags"]},
+                }
+            return {"pass": False, "failed_conditions": ["box_not_detected", *momentum["failed_conditions"]], "score": 0.0, "flags": momentum["flags"]}
         last = df.iloc[-1]
         close = float(last["close"])
         ma20 = self._safe_float(last.get("ma20"))
@@ -447,7 +485,7 @@ class StrategyScorer:
             "close_near_top": close_near_top,
             "width_ok": width_ok,
             "trend_background_ok": bool(ma20 is not None and ma60 is not None and ma20 >= ma60 * 0.95 and close >= ma20 * 0.95),
-            "adx_background_ok": adx_value >= self.trend_config.adx_hard_floor,
+            "adx_background_ok": (not self.trend_config.require_adx_for_breakout) or adx_value >= self.trend_config.adx_hard_floor,
         }
         failed = []
         if not flags["close_near_top"]:
@@ -549,6 +587,25 @@ class StrategyScorer:
                     "box_width_pct": round(width_pct, 4),
                 }
         return {"box_start_idx": None, "box_end_idx": None, "box_days": None, "box_high": None, "box_low": None, "box_width_pct": None}
+
+    def _detect_momentum_expansion(self, df: pd.DataFrame) -> dict:
+        if len(df) < max(60, self.trend_config.ma_short + self.trend_config.ma_slope_lookback + 1):
+            return {"pass": False, "failed_conditions": ["insufficient_momentum_history"], "flags": {}}
+        last = df.iloc[-1]
+        close = self._safe_float(last.get("close"))
+        ma20 = self._safe_float(last.get("ma20"))
+        ma20_slope = self._safe_float(last.get("ma20_slope"))
+        rolling_high_60d = float(pd.to_numeric(df["high"], errors="coerce").tail(60).max())
+        avg_turnover_5 = self._safe_float(last.get("avg_turnover_5"))
+        avg_turnover_20 = self._safe_float(last.get("avg_turnover_20"))
+        flags = {
+            "near_60d_high": bool(close is not None and close >= rolling_high_60d * 0.97),
+            "turnover_expanding": bool(avg_turnover_5 is not None and avg_turnover_20 is not None and avg_turnover_5 >= avg_turnover_20 * 1.2),
+            "above_ma20": bool(close is not None and ma20 is not None and close > ma20),
+            "ma20_slope_positive": bool(ma20_slope is not None and ma20_slope > 0),
+        }
+        failed = [name for name, passed in flags.items() if not passed]
+        return {"pass": not failed, "failed_conditions": failed, "flags": flags}
 
     def _evaluate_breakout_pre_tension(self, df: pd.DataFrame, box: dict) -> dict:
         box_start = int(box["box_start_idx"])

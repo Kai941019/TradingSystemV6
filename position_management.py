@@ -74,6 +74,28 @@ def _safe_float(value: object) -> float | None:
     return float(value)
 
 
+# Override the legacy prompt/parser text above; the original strings were mojibake
+# from an older encoding pass.
+def parse_holding_symbols(raw: str) -> list[str]:
+    symbols = [item.strip() for item in re.split(r"[,，\s]+", raw) if item.strip()]
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for symbol in symbols:
+        normalized = symbol.upper()
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped.append(normalized)
+    return deduped
+
+
+def prompt_holding_symbols() -> list[str]:
+    try:
+        raw = input("請輸入已持有標的代號（可用逗號或空白分隔；若無持股請直接按 Enter）：").strip()
+    except EOFError:
+        raw = ""
+    return parse_holding_symbols(raw)
+
+
 def _swing_indices(df: pd.DataFrame, column: str, window: int, mode: str) -> list[int]:
     values = df[column].to_numpy()
     indices: list[int] = []

@@ -54,33 +54,88 @@ def _dataclass_field_names(cls: type) -> set[str]:
 @dataclass(slots=True)
 class UniverseConfig:
     industries: tuple[str, ...] = ("All",)
-    min_avg_volume_shares: int = 1_000_000
-    min_avg_turnover: float = 80_000_000.0
-    history_days: int = 250
-    min_holding_history_days: int = 250
-    history_minimum_close: float = 20.0
-    history_min_avg_turnover_large_cap: float = 150_000_000.0
-    history_min_avg_turnover_mid_cap: float = 80_000_000.0
-    history_min_avg_turnover_small_cap: float = 40_000_000.0
-    history_min_avg_turnover_default: float = 40_000_000.0
-    universe_top_n_by_daily_volume: int = 200
-    universe_drop_bottom_pct: float = 0.10
+    market_profile: str = "TW"
+    min_avg_volume_shares: int = 200_000
+    min_avg_turnover: float = 40_000_000.0  # TWD
+    history_days: int = 120
+    min_holding_history_days: int = 120
+    history_minimum_close: float = 30.0
+    market_cap_large_threshold: float = 500_000_000_000.0  # TWD, 5000 億
+    market_cap_mid_threshold: float = 100_000_000_000.0  # TWD, 1000 億
+    market_cap_small_threshold: float = 30_000_000_000.0  # TWD, 300 億
+    history_min_avg_turnover_large_cap: float = 150_000_000.0  # TWD
+    history_min_avg_turnover_mid_cap: float = 60_000_000.0  # TWD
+    history_min_avg_turnover_small_cap: float = 30_000_000.0  # TWD
+    history_min_avg_turnover_default: float = 30_000_000.0  # TWD
+    fallback_turnover_threshold: float = 60_000_000.0  # TWD
+    drop_missing_market_cap: bool = True
+    use_liquidity_percentile_filter: bool = True
+    liquidity_percentile_keep: float = 0.60
+    minimum_universe_size: int = 20
+    universe_target_min: int = 30
+    universe_target_max: int = 120
+    active_volume_keep_percentile: float = 0.60
+    max_active_volume_universe: int = 300
+    drop_bottom_percentile: float = 0.00
+    liquidity_capacity_epsilon: float = 0.001
+    max_industry_weight: float | None = 0.50
+    max_symbols_per_industry: int | None = None
+    universe_top_n_by_daily_volume: int = 300
+    universe_drop_bottom_pct: float = 0.00
     quality_path_enabled: bool = True
-    quality_path_min_avg_turnover: float = 100_000_000.0
-    quality_path_min_market_cap: float = 30_000_000_000.0
+    quality_path_min_avg_turnover: float = 50_000_000.0  # TWD
+    quality_path_min_market_cap: float = 20_000_000_000.0  # TWD
     quality_path_min_close: float = 20.0
-    quality_path_min_avg_volume_shares: int = 300_000
-    quality_path_require_trend: bool = True
+    quality_path_min_avg_volume_shares: int = 100_000
+    quality_min_trend_score: float = 0.0
+    quality_path_require_trend: bool = False
+    enable_fundamental_guardrails: bool = False
+    require_positive_operating_cash_flow: bool = True
+    require_positive_free_cash_flow: bool = False
+    min_revenue_yoy_growth: float | None = None
+    min_ebit_margin: float | None = None
+    max_debt_to_equity: float | None = None
+    strict_fundamental_data: bool = True
 
     def __post_init__(self) -> None:
+        if self.market_profile not in {"TW", "US"}:
+            raise ConfigValidationError("market_profile must be one of: TW, US.")
         _ensure_positive("history_days", self.history_days)
         _ensure_positive("min_holding_history_days", self.min_holding_history_days)
         _ensure_positive("min_avg_volume_shares", self.min_avg_volume_shares)
         _ensure_positive("min_avg_turnover", self.min_avg_turnover)
         _ensure_positive("history_minimum_close", self.history_minimum_close)
+        for name in (
+            "market_cap_large_threshold",
+            "market_cap_mid_threshold",
+            "market_cap_small_threshold",
+            "fallback_turnover_threshold",
+            "liquidity_capacity_epsilon",
+            "quality_path_min_avg_turnover",
+            "quality_path_min_market_cap",
+            "quality_path_min_close",
+            "quality_path_min_avg_volume_shares",
+        ):
+            _ensure_positive(name, getattr(self, name))
+        _ensure_positive("quality_min_trend_score", self.quality_min_trend_score, allow_zero=True)
+        if not (self.market_cap_large_threshold > self.market_cap_mid_threshold > self.market_cap_small_threshold):
+            raise ConfigValidationError("market cap thresholds must satisfy large > mid > small.")
         _ensure_unit_interval("universe_drop_bottom_pct", self.universe_drop_bottom_pct, allow_zero=True, allow_one=False)
+        _ensure_unit_interval("liquidity_percentile_keep", self.liquidity_percentile_keep, allow_zero=False, allow_one=True)
+        _ensure_unit_interval("active_volume_keep_percentile", self.active_volume_keep_percentile, allow_zero=False, allow_one=True)
+        _ensure_unit_interval("drop_bottom_percentile", self.drop_bottom_percentile, allow_zero=True, allow_one=False)
         if self.universe_top_n_by_daily_volume < 0:
             raise ConfigValidationError("universe_top_n_by_daily_volume must be >= 0.")
+        if self.max_active_volume_universe < 0:
+            raise ConfigValidationError("max_active_volume_universe must be >= 0.")
+        if self.minimum_universe_size < 0 or self.universe_target_min < 0 or self.universe_target_max < 0:
+            raise ConfigValidationError("universe size targets must be >= 0.")
+        if self.universe_target_max and self.universe_target_max < self.universe_target_min:
+            raise ConfigValidationError("universe_target_max must be >= universe_target_min.")
+        if self.max_industry_weight is not None:
+            _ensure_unit_interval("max_industry_weight", self.max_industry_weight, allow_zero=False, allow_one=True)
+        if self.max_symbols_per_industry is not None and self.max_symbols_per_industry <= 0:
+            raise ConfigValidationError("max_symbols_per_industry must be > 0 when set.")
         if not self.industries:
             raise ConfigValidationError("industries must contain at least one entry.")
 
@@ -98,7 +153,11 @@ class TrendConfig:
     adx_strong_trend_threshold: float = 25.0
     adx_hard_floor: float = 12.0
     require_adx_for_pullback: bool = True
-    require_adx_for_breakout: bool = False
+    require_adx_for_breakout: bool = True
+    enable_adx_filter: bool = True
+    min_adx: float = 20.0
+    require_di_positive: bool = True
+    enable_kama_filter: bool = False
 
     def __post_init__(self) -> None:
         for name in ("ma_fast", "ma_short", "ma_mid", "ma_long", "ma_slope_lookback", "ma_acceleration_lookback", "adx_period"):
@@ -108,33 +167,34 @@ class TrendConfig:
         _ensure_positive("adx_trend_threshold", self.adx_trend_threshold, allow_zero=True)
         _ensure_positive("adx_strong_trend_threshold", self.adx_strong_trend_threshold, allow_zero=True)
         _ensure_positive("adx_hard_floor", self.adx_hard_floor, allow_zero=True)
+        _ensure_positive("min_adx", self.min_adx, allow_zero=True)
 
 
 @dataclass(slots=True)
 class PullbackConfig:
-    pullback_lookback: int = 10
+    pullback_lookback: int = 20
     swing_window: int = 3
     pullback_min_pct_from_high: float = 0.02
-    pullback_max_pct_from_high: float = 0.10
+    pullback_max_pct_from_high: float = 0.18
     shallow_pullback_min_pct: float = 0.02
-    shallow_pullback_max_pct: float = 0.10
+    shallow_pullback_max_pct: float = 0.15
     retracement_pullback_min: float = 0.382
     retracement_pullback_max: float = 0.618
     retracement_pullback_deep_max: float = 0.786
-    candidate_require_any_support: bool = True
+    candidate_require_any_support: bool = False
     allow_candidate_without_trigger: bool = True
-    max_ma20_distance_pct: float = 0.03
-    pullback_volume_ratio_max: float = 0.9
-    support_band_pct_ma: float = 0.02
-    support_band_pct_avwap: float = 0.03
-    support_band_pct_breakout: float = 0.02
-    support_band_pct_fib: float = 0.02
-    support_band_pct_poc: float = 0.02
+    max_ma20_distance_pct: float = 0.08
+    pullback_volume_ratio_max: float = 1.20
+    support_band_pct_ma: float = 0.04
+    support_band_pct_avwap: float = 0.05
+    support_band_pct_breakout: float = 0.04
+    support_band_pct_fib: float = 0.04
+    support_band_pct_poc: float = 0.04
     fib_golden_min: float = 0.500
     fib_golden_max: float = 0.618
     fib_deep_value_min: float = 0.618
     fib_deep_value_max: float = 0.786
-    trigger_volume_ratio_min: float = 1.2
+    trigger_volume_ratio_min: float = 1.0
     extreme_depth_fail_pct: float = 0.35
     require_reversal_candle: bool = True
     allow_bullish_engulfing: bool = True
@@ -183,19 +243,19 @@ class PullbackConfig:
 @dataclass(slots=True)
 class BreakoutConfig:
     breakout_box_min_days: int = 5
-    breakout_box_max_days: int = 15
-    breakout_close_to_top_max: float = 0.02
-    breakout_volume_ratio_min: float = 1.5
-    breakout_pre_volume_ratio_max: float = 0.9
-    upper_shadow_max_ratio: float = 0.35
-    micro_breakout_lookback: int = 5
+    breakout_box_max_days: int = 30
+    breakout_close_to_top_max: float = 0.04
+    breakout_volume_ratio_min: float = 1.20
+    breakout_pre_volume_ratio_max: float = 1.20
+    upper_shadow_max_ratio: float = 0.45
+    micro_breakout_lookback: int = 10
     breakout_retest_enabled: bool = True
-    breakout_retest_lookback: int = 5
-    breakout_retest_tolerance_pct: float = 0.02
-    breakout_retest_band_pct: float = 0.02
-    breakout_retest_volume_ratio_max: float = 0.9
-    candidate_tight_range_threshold: float = 0.12
-    ideal_tight_range_threshold: float = 0.08
+    breakout_retest_lookback: int = 10
+    breakout_retest_tolerance_pct: float = 0.04
+    breakout_retest_band_pct: float = 0.04
+    breakout_retest_volume_ratio_max: float = 1.20
+    candidate_tight_range_threshold: float = 0.20
+    ideal_tight_range_threshold: float = 0.12
 
     def __post_init__(self) -> None:
         for name in ("breakout_box_min_days", "breakout_box_max_days", "micro_breakout_lookback", "breakout_retest_lookback"):
@@ -220,10 +280,10 @@ class BreakoutConfig:
 
 @dataclass(slots=True)
 class RankingConfig:
-    score_threshold: float = 10.0
+    score_threshold: float = 5.0
     volume_ratio_window: int = 10
     rr_small_size_penalty_threshold: float = 0.02
-    watchlist_top_n: int = 10
+    watchlist_top_n: int = 30
     max_sector_names_in_watchlist: int = 2
     candidate_score_weight: float = 0.6
     trigger_score_weight: float = 0.4
@@ -251,7 +311,7 @@ class ExecutionConfig:
     allow_gap_entry: bool = True
     slippage_assumption_pct: float = 0.001
     order_sizing_mode: str = "risk_based"
-    execution_confirmation_bars: int = 1
+    execution_confirmation_bars: int = 2
     max_breakout_confirm_close_buffer_pct: float = 0.03
 
     def __post_init__(self) -> None:
@@ -301,7 +361,8 @@ class RiskConfig:
     runner_position_pct: float = 0.5
     trailing_exit_method: str = "chandelier"
     ma_trailing_period: int = 10
-
+    post_entry_observation_bars: int = 3
+    disable_breakeven_move_in_observation: bool = True
     stop_mode: StopMode = field(init=False)
     trailing_method: TrailingExitMethod = field(init=False)
 
@@ -372,6 +433,9 @@ class MarketRegimeConfig:
     neutral_watchlist_size_multiplier: float = 0.8
     choppy_watchlist_size_multiplier: float = 0.6
     bearish_watchlist_size_multiplier: float = 0.3
+    flat_mode_adx_floor: float = 15.0
+    flat_mode_risk_multiplier: float = 0.0
+    flat_mode_watchlist_size_multiplier: float = 0.0
 
     def __post_init__(self) -> None:
         for name in ("market_ma_short", "market_ma_mid", "market_return_lookback", "market_adx_period"):
@@ -388,6 +452,9 @@ class MarketRegimeConfig:
             "neutral_watchlist_size_multiplier",
             "choppy_watchlist_size_multiplier",
             "bearish_watchlist_size_multiplier",
+            "flat_mode_adx_floor",
+            "flat_mode_risk_multiplier",
+            "flat_mode_watchlist_size_multiplier",
         ):
             _ensure_positive(name, getattr(self, name), allow_zero=True)
 

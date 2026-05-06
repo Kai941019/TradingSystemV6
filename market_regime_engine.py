@@ -48,6 +48,12 @@ class MarketRegimeEngine:
         bullish = bool(ma_short and ma_mid and close >= ma_short >= ma_mid and market_return >= 0)
         bearish = bool(ma_short and ma_mid and close < ma_short and ma_short < ma_mid and market_return <= self.market_config.market_max_drawdown_5d)
         choppy = bool(adx_value < self.trend_config.adx_hard_floor or (ma_short and ma_mid and abs(ma_short - ma_mid) / max(ma_mid, 1e-6) < 0.01))
+        # Flat: very low ADX AND price below MA60 → no edge detected, stay cash
+        flat = bool(
+            adx_value < self.market_config.flat_mode_adx_floor
+            and ma_mid is not None
+            and close < ma_mid
+        )
 
         if bullish and adx_value >= self.trend_config.adx_trend_threshold:
             market_state = "bullish"
@@ -67,6 +73,15 @@ class MarketRegimeEngine:
             size_multiplier = self.market_config.bearish_watchlist_size_multiplier
             pullback_weight = 0.7
             breakout_weight = 0.2
+        elif flat:
+            market_state = "flat"
+            confidence = 0.3
+            allow_breakout = False
+            prefer_pullback = False
+            risk_multiplier = self.market_config.flat_mode_risk_multiplier
+            size_multiplier = self.market_config.flat_mode_watchlist_size_multiplier
+            pullback_weight = 0.0
+            breakout_weight = 0.0
         elif choppy:
             market_state = "choppy"
             confidence = 0.55

@@ -31,11 +31,20 @@ class ExitEngine:
         final_primary = initial_plan.stop_price
         risk_pct = max((entry_price - final_primary) / max(entry_price, 1e-6), 0.0)
 
+        # Belt-and-suspenders: primary fix is in choose_initial_stop(), but
+        # downstream consumers read risk_pct directly so it must never exceed
+        # hard_stop_pct regardless of floating-point edge cases.
+        if self.risk_config.hard_stop_pct and risk_pct > self.risk_config.hard_stop_pct:
+            risk_pct = self.risk_config.hard_stop_pct
+
         stop_quality = "good"
         risk_note = initial_plan.stop_source
         if risk_pct > self.risk_config.wide_stop_pct_threshold:
             stop_quality = "wide"
             risk_note = "stop_too_wide_reduce_size_or_skip"
+        elif self.risk_config.hard_stop_pct and risk_pct > self.risk_config.hard_stop_pct * 0.8:
+            stop_quality = "tight_max"
+            risk_note = "near_hard_stop_limit"
         elif atr is not None and atr / max(entry_price, 1e-6) > self.risk_config.atr_large_pct_threshold:
             stop_quality = "volatile"
             risk_note = "atr_too_large_use_smaller_size"

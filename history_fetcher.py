@@ -8,8 +8,8 @@ from io import StringIO
 from dataclasses import dataclass
 from datetime import date, datetime
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.parse import urljoin, urlencode
+from urllib.request import HTTPSHandler, Request, build_opener, urlopen
 
 import pandas as pd
 
@@ -24,25 +24,42 @@ REQUEST_HEADERS = {
 }
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        return None
+def _clone_request_for_redirect(req: Request, location: str) -> Request:
+    redirected_url = urljoin(req.full_url, location)
+    return Request(redirected_url, headers=dict(req.header_items()), method=req.get_method())
+
+
+def _open_following_temporary_redirects(req: Request, timeout: int, opener=None, max_redirects: int = 5):
+    current_req = req
+    for _ in range(max_redirects + 1):
+        try:
+            if opener is None:
+                return urlopen(current_req, timeout=timeout)
+            return opener.open(current_req, timeout=timeout)
+        except HTTPError as exc:
+            if exc.code not in {301, 302, 303, 307, 308}:
+                raise
+            location = exc.headers.get("Location")
+            if not location:
+                raise
+            current_req = _clone_request_for_redirect(current_req, location)
+    raise HTTPError(req.full_url, 508, "Too many redirects", hdrs=None, fp=None)
 
 
 def _open_with_ssl_fallback(req: Request, timeout: int):
     try:
-        return urlopen(req, timeout=timeout)
+        return _open_following_temporary_redirects(req, timeout)
     except URLError as exc:
         ssl_error = getattr(exc, "reason", None)
         if not isinstance(ssl_error, ssl.SSLCertVerificationError):
             raise
 
     insecure_context = ssl._create_unverified_context()
-    opener = build_opener(HTTPSHandler(context=insecure_context), _NoRedirectHandler)
+    opener = build_opener(HTTPSHandler(context=insecure_context))
     last_error: HTTPError | None = None
     for attempt in range(4):
         try:
-            return opener.open(req, timeout=timeout)
+            return _open_following_temporary_redirects(req, timeout, opener=opener)
         except HTTPError as exc:
             if exc.code not in {307, 308}:
                 raise

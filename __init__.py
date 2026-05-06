@@ -23,7 +23,7 @@ from .universe import prepare_scan_candidates
 
 # Filtering and detection
 from .universe_filter import UniverseFilter
-from .universe_filter import debug_symbol_paths
+from .universe_filter import debug_symbol_paths, diagnose_filter_funnel
 from .pullback_detector import PullbackDetector
 from .breakout_detector import BreakoutDetector
 from .trend_filter import TrendFilter
@@ -31,9 +31,6 @@ from .strategy_scoring import StrategyScorer
 from .entry_trigger_engine import EntryTriggerEngine
 from .exit_engine import ExitEngine
 from .market_regime_engine import MarketRegimeEngine
-
-# Engine and output (import last to avoid circular deps)
-from .engine import run_scan, save_watchlist
 
 __all__ = [
     "BaseFetcher",
@@ -65,3 +62,11 @@ __all__ = [
     "save_universe",
     "save_watchlist",
 ]
+
+
+def __getattr__(name):
+    if name in {"run_scan", "save_watchlist"}:
+        from .engine import run_scan, save_watchlist
+
+        return {"run_scan": run_scan, "save_watchlist": save_watchlist}[name]
+    raise AttributeError(f"module 'scanner' has no attribute {name!r}")

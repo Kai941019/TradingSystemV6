@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
@@ -10,13 +11,62 @@ from .config import ScannerConfig, UniverseConfig
 from .data_fetcher import is_tw_etf_symbol
 from .data_quality import MarketDataDoubleChecker
 from .history_fetcher import fetch_symbol_history
+from .indicators import atr, rsi
 from .scan_types import UniverseEntry
 
+logger = logging.getLogger(__name__)
 
 THEME_UNIVERSE: dict[str, tuple[str, ...]] = {
     "AI": ("2308", "2317", "2356", "2376", "2382", "2383", "3231", "3443", "6669"),
     "Semiconductor": ("2303", "2330", "2344", "3034", "3105", "3711", "4966", "6415", "6488"),
+    "EV": ("2207", "2227", "3037", "6488"),
+    "Server": ("2324", "2356", "3231", "3443", "6669"),
+    "ABF_PCB": ("2383", "3037", "6269", "8046"),
 }
+
+# ---------------------------------------------------------------------------
+# Industry map — loaded once from data/industry_map.csv on first call.
+# The scanner works without it (falls back to "Unknown"), but running
+# scripts/build_industry_map.py first gives every symbol a real label.
+# ---------------------------------------------------------------------------
+_INDUSTRY_MAP: dict[str, dict] | None = None
+
+
+def _load_industry_map(path: Path | None = None) -> dict[str, dict]:
+    """Return symbol → {industry, sector} mapping. Cached after first call."""
+    global _INDUSTRY_MAP
+    if _INDUSTRY_MAP is not None:
+        return _INDUSTRY_MAP
+    map_path = path or Path("data/industry_map.csv")
+    if not map_path.exists():
+        logger.warning(
+            "Industry map not found at %s. "
+            "Run: python scripts/build_industry_map.py",
+            map_path,
+        )
+        _INDUSTRY_MAP = {}
+        return _INDUSTRY_MAP
+    try:
+        df = pd.read_csv(map_path, dtype=str, encoding="utf-8-sig")
+        _INDUSTRY_MAP = {
+            str(row["symbol"]).strip(): {
+                "industry": str(row.get("industry", "Unknown")).strip(),
+                "sector": str(row.get("sector", "Unknown")).strip(),
+            }
+            for _, row in df.iterrows()
+            if pd.notna(row.get("symbol"))
+        }
+        logger.debug("Loaded industry map: %d symbols from %s", len(_INDUSTRY_MAP), map_path)
+    except Exception as exc:
+        logger.warning("Failed to load industry map from %s: %s", map_path, exc)
+        _INDUSTRY_MAP = {}
+    return _INDUSTRY_MAP
+
+
+def _reset_industry_map_cache() -> None:
+    """Clear the in-process cache. Used in tests to inject a fixture map."""
+    global _INDUSTRY_MAP
+    _INDUSTRY_MAP = None
 
 
 def _symbol_theme_map() -> dict[str, set[str]]:
@@ -34,6 +84,7 @@ def build_daily_universe(
     include_all_symbols: bool = False,
 ) -> list[UniverseEntry]:
     theme_map = _symbol_theme_map()
+    industry_map = _load_industry_map()
     allowed = set(industries)
     include_all = include_all_symbols or not industries or "All" in allowed
     ranked_rows: list[tuple[float, UniverseEntry]] = []
@@ -41,13 +92,20 @@ def build_daily_universe(
     for _, row in snapshot.iterrows():
         symbol = str(row["symbol"]).strip()
         row_industry = str(row.get("industry", "")).strip()
+
+        # Inject real industry from the static map when snapshot has no industry
+        mapped = industry_map.get(symbol, {})
+        if not row_industry or row_industry in ("", "Unknown"):
+            row_industry = mapped.get("industry", "")
+
         if include_all:
             if is_tw_etf_symbol(symbol):
                 tags = ("ETF",)
                 industry = "ETF"
             else:
                 tags = tuple(sorted(theme_map.get(symbol, ())))
-                industry = row_industry or (tags[0] if tags else "All")
+                # Prefer mapped industry; fall back to theme tag; last resort: "" → "Unknown"
+                industry = row_industry or (tags[0] if tags else "")
         else:
             if is_tw_etf_symbol(symbol) and "ETF" in allowed:
                 tags = ("ETF",)
@@ -306,8 +364,15 @@ def prepare_scan_candidates(
         merged["ma10"] = merged["close"].rolling(10, min_periods=10).mean()
         merged["ma20"] = merged["close"].rolling(20, min_periods=20).mean()
         merged["ma60"] = merged["close"].rolling(60, min_periods=60).mean()
+        merged["ma120"] = merged["close"].rolling(120, min_periods=120).mean()
         merged["ma200"] = merged["close"].rolling(200, min_periods=200).mean()
-        merged["ma20_slope"] = merged["ma20"].pct_change(5)
+        merged["ma20_slope"] = merged["ma20"].pct_change(5, fill_method=None)
+        try:
+            merged["atr14"] = atr(merged, 14)
+            merged["rsi14"] = rsi(merged["close"], 14)
+        except Exception:
+            merged["atr14"] = pd.NA
+            merged["rsi14"] = pd.NA
 
         if persist_history:
             save_price_history(merged, entry.symbol, data_dir=data_dir)

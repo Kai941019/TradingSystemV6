@@ -51,11 +51,20 @@ class DataQualityIssue:
 
 
 class MarketDataDoubleChecker:
-    def __init__(self, trade_date: date | datetime | str, fetch_days: int = 10) -> None:
+    def __init__(
+        self,
+        trade_date: date | datetime | str,
+        fetch_days: int = 10,
+        max_consecutive_fetch_failures: int = 5,
+    ) -> None:
         self.trade_date = _normalize_trade_date(trade_date)
         self.fetch_days = fetch_days
+        self.max_consecutive_fetch_failures = max(1, max_consecutive_fetch_failures)
         self._daily_bar_cache: dict[tuple[str, str], dict | None] = {}
         self._issue_keys: set[tuple[str, str, str, str, str, str]] = set()
+        self._consecutive_fetch_failures = 0
+        self._fetch_disabled = False
+        self._fetch_disabled_reason: str | None = None
         self.issues: list[DataQualityIssue] = []
 
     def add_issue(
@@ -137,23 +146,46 @@ class MarketDataDoubleChecker:
 
         return normalized
 
+    def _mark_fetch_failure(self, symbol: str, market: str, exc: Exception) -> None:
+        self._consecutive_fetch_failures += 1
+        self.add_issue(
+            scope="history_fetch",
+            symbol=symbol,
+            market=market,
+            severity="error",
+            message=f"Authoritative history fetch failed: {exc.__class__.__name__}: {exc}",
+        )
+        if self._consecutive_fetch_failures >= self.max_consecutive_fetch_failures:
+            self._fetch_disabled = True
+            self._fetch_disabled_reason = (
+                f"Authoritative history fetch disabled after "
+                f"{self._consecutive_fetch_failures} consecutive failures. "
+                "Use the official EOD pipeline / clean storage before running scanner."
+            )
+            self.add_issue(
+                scope="market_status",
+                symbol="TW_MARKET",
+                market="MULTI",
+                severity="error",
+                message=self._fetch_disabled_reason,
+            )
+
     def get_verified_daily_bar(self, symbol: str, market: str) -> dict | None:
         cache_key = (symbol, market)
         if cache_key in self._daily_bar_cache:
             return self._daily_bar_cache[cache_key]
+        if self._fetch_disabled:
+            self._daily_bar_cache[cache_key] = None
+            return None
 
         try:
             fetched = fetch_symbol_history(symbol, market, end_date=self.trade_date, days=self.fetch_days)
         except Exception as exc:
-            self.add_issue(
-                scope="history_fetch",
-                symbol=symbol,
-                market=market,
-                severity="error",
-                message=f"Authoritative history fetch failed: {exc.__class__.__name__}: {exc}",
-            )
+            self._mark_fetch_failure(symbol, market, exc)
             self._daily_bar_cache[cache_key] = None
             return None
+
+        self._consecutive_fetch_failures = 0
 
         normalized = self._validate_history_frame(fetched, symbol, market)
         if normalized.empty:

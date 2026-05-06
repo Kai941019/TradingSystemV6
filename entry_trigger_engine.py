@@ -111,6 +111,7 @@ class EntryTriggerEngine:
             confirmation_score += 2.0
         if fvg_bonus:
             confirmation_score += 2.0
+        trigger_score = confirmation_score + retest["score"]
 
         state = "candidate"
         if retest["pass"]:
@@ -124,6 +125,7 @@ class EntryTriggerEngine:
             "confirmed_pass": confirmed,
             "retest_pass": retest["pass"],
             "trigger_pass": confirmed or retest["pass"],
+            "trigger_score": round(trigger_score, 2),
             "confirmation_score": round(confirmation_score, 2),
             "retest_score": round(retest["score"], 2),
             "flags": {
@@ -163,6 +165,7 @@ class EntryTriggerEngine:
             "confirmed_pass": False,
             "retest_pass": False,
             "trigger_pass": False,
+            "trigger_score": 0.0,
             "confirmation_score": 0.0,
             "retest_score": 0.0,
             "flags": {},

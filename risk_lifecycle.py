@@ -125,6 +125,19 @@ def choose_initial_stop(
         stop_price = structure_stop if structure_stop is not None else atr_stop if atr_stop is not None else hard_stop
         stop_source = "structure_stop" if structure_stop is not None else "atr_stop" if atr_stop is not None else "hard_stop"
 
+    # Hard stop floor: hard_stop is the CLOSEST permissible stop (highest price
+    # for longs), acting as an absolute risk ceiling.  Any mode that places the
+    # stop further away — e.g. a post-crash structure low at –60% — is capped
+    # here.  HARD_ONLY is excluded: its stop_price already IS hard_stop.
+    if (
+        stop_mode is not StopMode.HARD_ONLY
+        and hard_stop is not None
+        and stop_price is not None
+        and stop_price < hard_stop
+    ):
+        stop_price = hard_stop
+        stop_source = f"{stop_source}_capped_by_hard_stop"
+
     if stop_price is None:
         raise ValueError("Unable to determine initial stop price from the configured stop mode and inputs.")
 
